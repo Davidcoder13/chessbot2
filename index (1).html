@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Play against the bot</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/cm-chessboard@8.11.0/assets/chessboard.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/cm-chessboard@8.11.0/assets/extensions/markers/markers.css">
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.0/dist/ort.min.js"></script>
+<style>
+  :root {
+    --bg: #14161a; --panel: #1d2026; --line: #2c313a; --text: #e6e8ec; --muted: #9aa3b2; --accent: #6ea8fe;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 20px 14px 40px; }
+  h1 { font-size: 20px; margin: 0 0 14px; font-weight: 600; }
+  .layout { display: flex; gap: 20px; flex-wrap: wrap; align-items: flex-start; }
+  .board-col { flex: 1 1 360px; max-width: 560px; }
+  #board { width: 100%; }
+  .side { flex: 1 1 260px; min-width: 240px; display: flex; flex-direction: column; gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .status { font-weight: 600; min-height: 1.4em; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button {
+    background: #262b33; color: var(--text); border: 1px solid var(--line); border-radius: 8px;
+    padding: 7px 12px; font: inherit; cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  button.on { background: var(--accent); color: #0b1220; border-color: var(--accent); font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  #moves { max-height: 180px; overflow-y: auto; font-variant-numeric: tabular-nums; }
+  #moves .n { color: var(--muted); }
+  .label { font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+
+  #dropZone {
+    border: 2px dashed var(--line);
+    border-radius: 8px;
+    padding: 16px 12px;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  #dropZone:hover, #dropZone.dragover {
+    border-color: var(--accent);
+    background: rgba(110, 168, 254, 0.08);
+  }
+  #dropZone.loaded {
+    border-style: solid;
+    border-color: #3fb950;
+  }
+  #fileInput { display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Play against the bot</h1>
+  <div class="layout">
+    <div class="board-col">
+      <div id="board"></div>
+    </div>
+    <div class="side">
+      <div class="card">
+        <div class="label">Model (.onnx)</div>
+        <div id="dropZone">
+          <div id="dropText">Drag & drop your <b>.onnx</b> file here<br><span class="muted">or click to browse</span></div>
+          <input type="file" id="fileInput" accept=".onnx">
+        </div>
+      </div>
+      <div class="card">
+        <div class="status" id="status">Waiting for model...</div>
+        <div class="muted" id="analysis">Drop an .onnx model file above to start playing.</div>
+      </div>
+      <div class="card">
+        <div class="label">Play as</div>
+        <div class="row">
+          <button id="asWhite" class="on">White</button>
+          <button id="asBlack">Black</button>
+          <button id="newGame">New game</button>
+          <button id="undo">Undo</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="label">Style: <span id="tempLabel"></span></div>
+        <input type="range" id="temp" min="0" max="1.5" step="0.05" value="0.8">
+        <div class="muted">Left = always plays its top choice. Right = looser, more human-like variety.</div>
+      </div>
+      <div class="card">
+        <div class="label">Moves</div>
+        <div id="moves"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import { Chess } from "https://cdn.jsdelivr.net/npm/chess.js@1.0.0/+esm";
+import { INPUT_EVENT_TYPE, Chessboard } from "https://cdn.jsdelivr.net/npm/cm-chessboard@8.11.0/src/Chessboard.js";
+import { Markers } from "https://cdn.jsdelivr.net/npm/cm-chessboard@8.11.0/src/extensions/markers/Markers.js";
+
+// Configure ONNX Runtime to run strictly single-threaded without proxy workers for local file use
+const ORT_BASE = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.0/dist/";
+ort.env.wasm.wasmPaths = ORT_BASE;
+ort.env.wasm.numThreads = 1;
+ort.env.wasm.proxy = false;
+
+// ---------- encoding: must match the Python training code exactly ----------
+const PIECE_IDX = { p: 0, n: 1, b: 2, r: 3, q: 4, k: 5 };
+const sqIndex = (name) => (parseInt(name[1], 10) - 1) * 8 + (name.charCodeAt(0) - 97);   // a1 = 0 ... h8 = 63
+
+function encode(g) {
+  const turn = g.turn();                           // "w" | "b"
+  const flip = turn === "b";                       // board is shown from the side-to-move's point of view
+  const x = new Float32Array(17 *
